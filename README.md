@@ -44,9 +44,11 @@ workflow it holds:
 
 - `main` accepts changes only through a pull request with one approval from a code owner
   who is not the author; no bypass actors.
-- The `production` environment requires a reviewer's approval for every run, forbids
-  self-review, and does not let admins bypass; its deployment-branch policy is `main` only,
-  and the read-only source token is released only there.
+- The `production` environment's deployment-branch policy is `main` only, and the read-only
+  source token is released only there; admins cannot bypass it. No human approver stands in
+  front of a run (owner decision 2026-08-25): any collaborator with write access can dispatch
+  a publish, and the prepublish guard — exact `main`, green `ci.yml`, green `release-gates.yml`
+  for that SHA — is the gate.
 - `tests/publish-npm-workflow.test.mjs` pins the workflow's security invariants (two jobs,
   `id-token` only on the publisher, SHA-pinned actions, exact npm, `single-branch` checkout,
   `--ignore-scripts` in the publisher, provenance off, kill switch first). `ci.yml` runs it on
@@ -54,22 +56,3 @@ workflow it holds:
 - The lane has a kill switch: the `production` environment variable `NPM_PUBLISHER_LANE`
   must equal `github-actions-oidc` or the first step refuses. Environment admins can flip it
   without a workflow edit.
-
-## Break glass
-
-The two-person rule (required reviewer ≠ dispatcher) has three reviewers — Unobtainiumrock,
-goodnight000, orange-juice-1024 — so one person's absence never blocks a release. If *no* second reviewer is
-reachable and a release cannot wait, an admin lifts the rule for one window:
-
-```
-ops/break-glass.sh status                      # what is the rule right now
-ops/break-glass.sh open "hotfix 0.9.x, <who> unreachable"   # lifts the reviewer rule; reason is recorded
-#   ...dispatch and publish...
-ops/break-glass.sh close                       # restores the three reviewers, no self-review, no admin bypass
-```
-
-While the glass is open, every other control still applies: `main`-only branch policy, the kill
-switch, the guard, OIDC, and the SHA-pinned workflow behind reviewed pull requests. Only the second
-human is removed. Both mutations are in GitHub's audit log under the caller's account and in
-`~/.local/state/sift-q-release/break-glass.log`; `open` and `close` each verify the live state and
-fail loudly rather than report a request as success. `close` is idempotent — run it whenever in doubt.
