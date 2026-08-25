@@ -40,8 +40,9 @@ name: publish-npm
 #
 # Why `environment: production` matters HERE and not in the private repo.
 #   GitHub enforces environment protection rules on PUBLIC repositories
-#   regardless of plan: the main-only deployment branch policy, the required
-#   reviewer, and can_admins_bypass=false are all real here. A dispatch from
+#   regardless of plan: the main-only deployment branch policy and
+#   can_admins_bypass=false are real here (no required reviewer: the guard,
+#   not a human approver, gates the write — owner decision 2026-08-25). A dispatch from
 #   any ref other than main never receives SIFT_Q_READ_TOKEN. The npm
 #   trusted-publisher record also names this environment; every field of that
 #   record (owner, repo, workflow filename, environment) must match exactly.
