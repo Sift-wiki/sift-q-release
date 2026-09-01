@@ -16,11 +16,13 @@ runner, and GitHub-hosted runners are free only for public repositories.
    ("all gates passed") and release-gates workflows green on that commit.
 2. A maintainer dispatches `publish-npm` here from `main`, first with
    `dry_run=true`. The job checks the private `main` out with a read-only
-   token, installs, packs the tarball, installs that tarball into a clean
+   token, requires npm's live package-owner list to equal the ratified set
+   (`goodnight00` and `unobtainiumrock_three`), installs, packs the tarball, installs that tarball into a clean
    prefix and runs it (`sift-q --version`, `sift-q install --dry-run`), and
    runs the private repository's publish guard against the exact commit.
 3. The maintainer dispatches again with `dry_run=false`. The same steps run,
-   then `npm publish` authenticates with the job's OIDC identity (no npm
+   then the publisher rechecks that exact owner set and binds it to the build
+   observation before `npm publish` authenticates with the job's OIDC identity (no npm
    token exists anywhere) and the run verifies `latest` on the registry.
 4. Rollback is roll-forward: npm versions are immutable and the OIDC lane
    cannot move dist-tags, so a bad release is followed by a fixed patch.

@@ -78,6 +78,29 @@ test('npm is pinned to an exact version and asserted after install', () => {
   assert.doesNotMatch(cfg, /npm@latest|npm@\^/);
 });
 
+test('the ratified npm maintainer set is exact and sorted', () => {
+  assert.match(cfg, /APPROVED_NPM_MAINTAINERS_JSON: '\["goodnight00","unobtainiumrock_three"\]'/);
+});
+
+test('both jobs verify the live npm owner set and bind the same observation before publish', () => {
+  assert.match(buildJob, /maintainer_set_sha256: \$\{\{ steps\.maintainers\.outputs\.snapshot_sha256 \}\}/);
+  assert.equal((cfg.match(/npm owner ls "\$PACKAGE"/g) || []).length, 2);
+  const blocks = [...wf.matchAll(/<<'VERIFY_NPM_MAINTAINERS'\n([\s\S]*?)\n\s+VERIFY_NPM_MAINTAINERS/g)]
+    .map((match) => match[1].split('\n').map((line) => line.replace(/^\s{10}/, '')).join('\n'));
+  assert.equal(blocks.length, 2, 'the build and publish jobs each carry a verifier');
+  assert.equal(blocks[0], blocks[1], 'the two verifier programs must be byte-identical');
+  assert.match(buildJob, /snapshot_sha256=\$SNAPSHOT_SHA256/);
+  assert.match(buildJob, /artifact\/npm-maintainer-set\.json/);
+  assert.match(publishJob, /BUILD_MAINTAINER_SET_SHA256: \$\{\{ needs\.build\.outputs\.maintainer_set_sha256 \}\}/);
+  assert.match(publishJob, /test "\$OBSERVATION_SHA256" = "\$EXPECTED_MAINTAINER_SET_SHA256"/);
+  assert.match(publishJob, /test "\$CURRENT_MAINTAINER_SET_SHA256" = "\$BUILD_MAINTAINER_SET_SHA256"/);
+  const guardAt = publishJob.indexOf('node "$RUNNER_TEMP/run-guard.mjs"');
+  const ownerAt = publishJob.lastIndexOf('npm owner ls "$PACKAGE"');
+  const publishAt = publishJob.indexOf('npm publish "$PUBLISH_TARBALL"');
+  assert.ok(guardAt > 0 && ownerAt > guardAt && publishAt > ownerAt,
+    'the live owner set is rechecked after the source guard and immediately before publish');
+});
+
 test('source checkout: private repo, read token, ref main, default depth, then an explicit unshallow of main only', () => {
   const checkouts = [...cfg.matchAll(/uses: actions\/checkout@[0-9a-f]{40}[^\n]*\n([\s\S]*?)(?=\n      - )/g)];
   assert.equal(checkouts.length, 2);
@@ -148,7 +171,7 @@ test('the full guard runs in the build job; the publish job re-runs it last befo
   const publishAt = publishJob.indexOf('npm publish "$PUBLISH_TARBALL"');
   assert.ok(guardAt > 0 && publishAt > guardAt, 'guard precedes the publish');
   const between = publishJob.slice(guardAt, publishAt);
-  assert.equal((between.match(/\n      - name:/g) || []).length, 1, 'exactly one step (the publish) follows the guard');
+  assert.equal((between.match(/\n      - name:/g) || []).length, 1, 'the maintainer recheck and publish share the one step after the guard');
 });
 
 // R1 (security re-verify 2026-08-20): zero third-party code executes in the
@@ -188,7 +211,7 @@ test('R1: the pinned npm installs into a runner-writable prefix and is put on PA
   // the PATH this step set up via GITHUB_PATH.
   const prefixedNpmCalls = (publishJob.match(/\$npm_prefix\/bin\/npm\b/g) || []).length;
   assert.equal(prefixedNpmCalls, 1, 'the pinned prefix path should be used only in the post-install version assertion');
-  assert.match(publishJob, /\n\s+run: npm publish "\$PUBLISH_TARBALL"/, 'npm publish must be a bare invocation, resolved via PATH');
+  assert.match(publishJob, /\n\s+npm publish "\$PUBLISH_TARBALL"/, 'npm publish must be a bare invocation, resolved via PATH');
   assert.match(publishJob, /\n\s+LATEST=\$\(npm view "\$PACKAGE" dist-tags\.latest/, 'npm view must be a bare invocation, resolved via PATH');
 });
 

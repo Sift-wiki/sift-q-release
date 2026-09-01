@@ -92,6 +92,10 @@ concurrency:
 env:
   PACKAGE: '@sift-wiki/q'
   SOURCE_REPO: Sift-wiki/sift-q-refactor
+  # Ratified human owner accounts. The live registry must match this exact
+  # set in both jobs; OIDC does not remove the independent publish authority
+  # held by an npm package owner.
+  APPROVED_NPM_MAINTAINERS_JSON: '["goodnight00","unobtainiumrock_three"]'
   # Exact npm: trusted publishing needs >= 11.5.1; npm@latest is the 12 line
   # whose engines exclude most of Node 22. Bump deliberately, with the test.
   NPM_VERSION: 11.19.0
@@ -113,6 +117,7 @@ jobs:
       version: ${{ steps.preflight.outputs.version }}
       tarball_sha256: ${{ steps.canary.outputs.tarball_sha256 }}
       source_sha: ${{ steps.source.outputs.sha }}
+      maintainer_set_sha256: ${{ steps.maintainers.outputs.snapshot_sha256 }}
     steps:
       # Kill switch and decision record (security review finding 4). The
       # variable lives on the `production` environment, so only environment
@@ -207,6 +212,79 @@ jobs:
           set -euo pipefail
           npm install -g "npm@$NPM_VERSION"
           test "$(npm --version)" = "$NPM_VERSION" || { echo "refusing: npm $(npm --version) != $NPM_VERSION"; exit 1; }
+
+      - name: verify the exact npm maintainer set
+        id: maintainers
+        run: |
+          set -euo pipefail
+          umask 077
+          npm owner ls "$PACKAGE" >"$RUNNER_TEMP/npm-maintainers.txt"
+          cat >"$RUNNER_TEMP/verify-npm-maintainers.mjs" <<'VERIFY_NPM_MAINTAINERS'
+          import { readFileSync, writeFileSync } from "node:fs";
+          const [observedPath, outputPath, approvedJson, packageName] = process.argv.slice(2);
+          const approved = JSON.parse(approvedJson);
+          if (!Array.isArray(approved) || approved.length === 0 ||
+              approved.some((value) => typeof value !== "string" || !/^[a-z0-9][a-z0-9._-]*$/.test(value)) ||
+              new Set(approved).size !== approved.length ||
+              JSON.stringify(approved) !== JSON.stringify([...approved].sort())) {
+            throw new Error("approved npm maintainer policy is not a non-empty sorted unique username array");
+          }
+          const raw = readFileSync(observedPath, "utf8");
+          const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          const observed = [];
+          let parseError = null;
+          for (const line of lines) {
+            const match = /^([a-z0-9][a-z0-9._-]*)\s+<([^<>\s]+@[^<>\s]+)>$/.exec(line);
+            if (match === null) {
+              parseError = "npm owner ls returned an unrecognized line";
+              break;
+            }
+            observed.push({ username: match[1], email: match[2] });
+          }
+          observed.sort((left, right) => left.username < right.username ? -1 : left.username > right.username ? 1 : 0);
+          const usernames = observed.map(({ username }) => username);
+          if (parseError === null && (lines.length === 0 || new Set(usernames).size !== usernames.length)) {
+            parseError = lines.length === 0
+              ? "npm owner ls returned an empty maintainer set"
+              : "npm owner ls returned duplicate maintainer usernames";
+          }
+          const missing = approved.filter((username) => !usernames.includes(username));
+          const unexpected = usernames.filter((username) => !approved.includes(username));
+          const accepted = parseError === null && missing.length === 0 && unexpected.length === 0;
+          const snapshot = {
+            schema: "sift-q-npm-maintainer-set-observation/v1",
+            package: packageName,
+            approved,
+            observed,
+            status: accepted ? "accepted" : "refused",
+            reason: parseError,
+            missing,
+            unexpected,
+          };
+          writeFileSync(outputPath, JSON.stringify(snapshot, null, 2) + "\n", { mode: 0o600 });
+          if (!accepted) {
+            console.error("npm publish refused: maintainer set differs from the ratified policy");
+            console.error(JSON.stringify({ reason: parseError, missing, unexpected }));
+            process.exit(1);
+          }
+          console.error("npm maintainer set accepted: " + usernames.join(", "));
+          VERIFY_NPM_MAINTAINERS
+          if ! node "$RUNNER_TEMP/verify-npm-maintainers.mjs" \
+            "$RUNNER_TEMP/npm-maintainers.txt" \
+            "$RUNNER_TEMP/npm-maintainer-set.json" \
+            "$APPROVED_NPM_MAINTAINERS_JSON" "$PACKAGE"; then
+            exit 1
+          fi
+          SNAPSHOT_SHA256=$(sha256sum "$RUNNER_TEMP/npm-maintainer-set.json" | cut -d' ' -f1)
+          echo "snapshot_sha256=$SNAPSHOT_SHA256" >>"$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/artifact"
+          cp "$RUNNER_TEMP/npm-maintainer-set.json" "$RUNNER_TEMP/artifact/npm-maintainer-set.json"
+          {
+            echo "## npm maintainer-set preflight"
+            echo
+            echo "- exact approved set observed"
+            echo "- observation sha256: $SNAPSHOT_SHA256"
+          } >>"$GITHUB_STEP_SUMMARY"
 
       - run: pnpm install --frozen-lockfile
 
@@ -308,7 +386,9 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: tarball
-          path: ${{ runner.temp }}/artifact/*.tgz
+          path: |
+            ${{ runner.temp }}/artifact/*.tgz
+            ${{ runner.temp }}/artifact/npm-maintainer-set.json
           if-no-files-found: error
           retention-days: 1
 
@@ -318,12 +398,14 @@ jobs:
           VERSION: ${{ steps.preflight.outputs.version }}
           SHA: ${{ steps.source.outputs.sha }}
           TARBALL_SHA256: ${{ steps.canary.outputs.tarball_sha256 }}
+          MAINTAINER_SET_SHA256: ${{ steps.maintainers.outputs.snapshot_sha256 }}
         run: |
           {
             echo "## dry run: $PACKAGE@$VERSION would publish"
             echo
             echo "- source: $SOURCE_REPO @ $SHA (origin/main)"
             echo "- tarball sha256: $TARBALL_SHA256"
+            echo "- npm maintainer-set observation sha256: $MAINTAINER_SET_SHA256"
             echo "- canary: passed; guard: passed with the read-only token"
             echo "- registry write: SKIPPED (dry_run=true)"
             echo
@@ -415,6 +497,7 @@ jobs:
         env:
           VERSION: ${{ needs.build.outputs.version }}
           EXPECTED_SHA256: ${{ needs.build.outputs.tarball_sha256 }}
+          EXPECTED_MAINTAINER_SET_SHA256: ${{ needs.build.outputs.maintainer_set_sha256 }}
         run: |
           set -euo pipefail
           TARBALL="$RUNNER_TEMP/artifact/sift-wiki-q-$VERSION.tgz"
@@ -422,6 +505,11 @@ jobs:
           ACTUAL=$(sha256sum "$TARBALL" | cut -d' ' -f1)
           echo "expected $EXPECTED_SHA256"; echo "actual   $ACTUAL"
           test "$ACTUAL" = "$EXPECTED_SHA256" || { echo "refusing: tarball changed between build and publish"; exit 1; }
+          test -f "$RUNNER_TEMP/artifact/npm-maintainer-set.json" || { echo "refusing: build maintainer-set observation missing"; exit 1; }
+          OBSERVATION_SHA256=$(sha256sum "$RUNNER_TEMP/artifact/npm-maintainer-set.json" | cut -d' ' -f1)
+          test "$OBSERVATION_SHA256" = "$EXPECTED_MAINTAINER_SET_SHA256" || {
+            echo "refusing: build maintainer-set observation digest differs"; exit 1;
+          }
           echo "PUBLISH_TARBALL=$TARBALL" >>"$GITHUB_ENV"
 
       - name: prepublish guard (publish job, last before the write)
@@ -488,7 +576,7 @@ jobs:
           GUARD
           node "$RUNNER_TEMP/run-guard.mjs"
 
-      - name: publish with OIDC trusted publishing
+      - name: recheck npm maintainers and publish with OIDC trusted publishing
         # `npm publish <tarball>` (NOT pnpm publish: pnpm 11 regressed OIDC;
         # NOT from the directory: the proved bytes are the tarball). Lifecycle
         # scripts are irrelevant for a tarball publish; --ignore-scripts makes
@@ -503,12 +591,80 @@ jobs:
         working-directory: packages/sift-q
         env:
           NPM_CONFIG_PROVENANCE: 'false'
-        run: npm publish "$PUBLISH_TARBALL" --ignore-scripts --access public --loglevel verbose
+          BUILD_MAINTAINER_SET_SHA256: ${{ needs.build.outputs.maintainer_set_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          npm owner ls "$PACKAGE" >"$RUNNER_TEMP/npm-maintainers.txt"
+          cat >"$RUNNER_TEMP/verify-npm-maintainers.mjs" <<'VERIFY_NPM_MAINTAINERS'
+          import { readFileSync, writeFileSync } from "node:fs";
+          const [observedPath, outputPath, approvedJson, packageName] = process.argv.slice(2);
+          const approved = JSON.parse(approvedJson);
+          if (!Array.isArray(approved) || approved.length === 0 ||
+              approved.some((value) => typeof value !== "string" || !/^[a-z0-9][a-z0-9._-]*$/.test(value)) ||
+              new Set(approved).size !== approved.length ||
+              JSON.stringify(approved) !== JSON.stringify([...approved].sort())) {
+            throw new Error("approved npm maintainer policy is not a non-empty sorted unique username array");
+          }
+          const raw = readFileSync(observedPath, "utf8");
+          const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+          const observed = [];
+          let parseError = null;
+          for (const line of lines) {
+            const match = /^([a-z0-9][a-z0-9._-]*)\s+<([^<>\s]+@[^<>\s]+)>$/.exec(line);
+            if (match === null) {
+              parseError = "npm owner ls returned an unrecognized line";
+              break;
+            }
+            observed.push({ username: match[1], email: match[2] });
+          }
+          observed.sort((left, right) => left.username < right.username ? -1 : left.username > right.username ? 1 : 0);
+          const usernames = observed.map(({ username }) => username);
+          if (parseError === null && (lines.length === 0 || new Set(usernames).size !== usernames.length)) {
+            parseError = lines.length === 0
+              ? "npm owner ls returned an empty maintainer set"
+              : "npm owner ls returned duplicate maintainer usernames";
+          }
+          const missing = approved.filter((username) => !usernames.includes(username));
+          const unexpected = usernames.filter((username) => !approved.includes(username));
+          const accepted = parseError === null && missing.length === 0 && unexpected.length === 0;
+          const snapshot = {
+            schema: "sift-q-npm-maintainer-set-observation/v1",
+            package: packageName,
+            approved,
+            observed,
+            status: accepted ? "accepted" : "refused",
+            reason: parseError,
+            missing,
+            unexpected,
+          };
+          writeFileSync(outputPath, JSON.stringify(snapshot, null, 2) + "\n", { mode: 0o600 });
+          if (!accepted) {
+            console.error("npm publish refused: maintainer set differs from the ratified policy");
+            console.error(JSON.stringify({ reason: parseError, missing, unexpected }));
+            process.exit(1);
+          }
+          console.error("npm maintainer set accepted: " + usernames.join(", "));
+          VERIFY_NPM_MAINTAINERS
+          if ! node "$RUNNER_TEMP/verify-npm-maintainers.mjs" \
+            "$RUNNER_TEMP/npm-maintainers.txt" \
+            "$RUNNER_TEMP/npm-maintainer-set.json" \
+            "$APPROVED_NPM_MAINTAINERS_JSON" "$PACKAGE"; then
+            exit 1
+          fi
+          CURRENT_MAINTAINER_SET_SHA256=$(sha256sum "$RUNNER_TEMP/npm-maintainer-set.json" | cut -d' ' -f1)
+          echo "build maintainer-set sha256:   $BUILD_MAINTAINER_SET_SHA256"
+          echo "publish maintainer-set sha256: $CURRENT_MAINTAINER_SET_SHA256"
+          test "$CURRENT_MAINTAINER_SET_SHA256" = "$BUILD_MAINTAINER_SET_SHA256" || {
+            echo "refusing: npm maintainer set changed after the build preflight"; exit 1;
+          }
+          npm publish "$PUBLISH_TARBALL" --ignore-scripts --access public --loglevel verbose
 
       - name: verify the registry now serves the published version as latest
         env:
           VERSION: ${{ needs.build.outputs.version }}
           SHA: ${{ needs.build.outputs.source_sha }}
+          MAINTAINER_SET_SHA256: ${{ needs.build.outputs.maintainer_set_sha256 }}
         run: |
           set -euo pipefail
           for attempt in 1 2 3 4 5 6; do
@@ -519,6 +675,7 @@ jobs:
                 echo "## published $PACKAGE@$VERSION to latest"
                 echo
                 echo "- source: $SOURCE_REPO @ $SHA"
+                echo "- npm maintainer-set observation sha256: $MAINTAINER_SET_SHA256"
                 echo "- https://www.npmjs.com/package/@sift-wiki/q/v/$VERSION"
                 echo "- rollback = roll forward: land a fix on main, bump the version, dispatch again."
               } >>"$GITHUB_STEP_SUMMARY"
